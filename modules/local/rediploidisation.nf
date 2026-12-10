@@ -278,7 +278,7 @@ process MAKE_REDIP_LINKS {
             --position-start-column ${redip_params.position_start_column}
             --position-end-column ${redip_params.position_end_column}
             ${species_col_arg}
-        """
+        """.stripIndent().trim().replaceAll(/\s+/, " ")
     } else {
         position_arg = "--bed-dir ${genespace_wd}/bed"
     }
@@ -310,6 +310,7 @@ process PREP_REDIP_CIRCOS {
 
     input:
     tuple val(species), val(plot_level), path(circos_links), path(chr_bed)
+    path branch_definitions
     path prep_script
     path redip_utils
 
@@ -335,6 +336,7 @@ process PREP_REDIP_CIRCOS {
     python ${prep_script} \
         --species ${species}.${plot_level} \
         --circos-links ${circos_links} \
+        --branch-definitions ${branch_definitions}/${species}.branch_definitions.tsv \
         --chr-bed ${chr_bed} \
         --output-dir rediploidisation/circos_inputs/${plot_level}/${species}
 
@@ -344,8 +346,8 @@ process PREP_REDIP_CIRCOS {
         cp "\$summary" rediploidisation/circos_input_summaries/${species}.${plot_level}.branch_summary.tsv
     else
         {
-            echo -e "branch_id\\tlink_rows"
-            echo -e "complete\\t0"
+            echo -e "plotted_branch_id\\tlink_rows\\tcolor"
+            echo -e "complete\\t0\\t"
         } > rediploidisation/circos_input_summaries/${species}.${plot_level}.branch_summary.tsv
     fi
     """
@@ -432,9 +434,9 @@ process PLOT_REDIP_SPECIES_TREE {
         ? "--annotation ${redip_params.species_tree_annotation}"
         : ""
 
-    def colors_arg = redip_params.branch_colors?.toString()?.trim()
-        ? "--colors ${redip_params.branch_colors}"
-        : ""
+    if (redip_params.branch_colors?.toString()?.trim()) {
+        throw new IllegalArgumentException("Custom branch_colors is incompatible with the shared Magma palette; set branch_colors to empty")
+    }
 
     def width = redip_params.species_tree_plot_width ?: 8
     def height = redip_params.species_tree_plot_height ?: 6
@@ -469,8 +471,7 @@ process PLOT_REDIP_SPECIES_TREE {
         --branch-label-x-offset ${branch_label_x_offset} \
         --branch-label-y-offset ${branch_label_y_offset} \
         --prune-to-branch-species ${prune_to_branch_species} \
-        ${annotation_arg} \
-        ${colors_arg}
+        ${annotation_arg}
     """
 }
 
@@ -573,7 +574,7 @@ with open(report_dir / "circos_branch_summary.tsv", "w", newline="") as out:
                 writer.writerow([
                     species,
                     plot_level,
-                    row.get("branch_id", ""),
+                    row.get("plotted_branch_id", row.get("branch_id", "")),
                     row.get("link_rows", ""),
                 ])
 PY
@@ -816,6 +817,7 @@ workflow REDIPLOIDISATION {
 
     PREP_REDIP_CIRCOS(
         circos_links_with_chr_beds_ch,
+        WRITE_BRANCH_DEFS.out,
         prep_script_ch,
         redip_utils_ch
     )

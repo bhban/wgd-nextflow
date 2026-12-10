@@ -1,2 +1,6 @@
 apptainer/
 *.sif
+
+# Python cache files
+__pycache__/
+*.pyc

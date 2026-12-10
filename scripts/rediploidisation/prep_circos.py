@@ -21,6 +21,26 @@ The complete plot shows all links for the species/layer. Branch-specific plots
 show only links assigned to one redip branch/colour, which helps with visual
 clutter. This replaces the older behaviour where per-branch link files were
 written but only one top-level circos.conf was generated.
+
+Branch colours and ambiguous branch calls
+--------------------------------------------
+Branch colours are assigned here using a Magma-style sequential palette.
+Branch IDs are ordered from youngest to oldest using branch_sort_key. The
+youngest/LORe end uses the warm orange-yellow end of the spectrum, while the
+oldest/AORe end uses the dark purple/blue end.
+
+For ambiguous rediploidisation calls, Circos plotting uses
+oldest_possible_redip_branch: the earliest/oldest branch compatible with the
+observed gene tree. redip_branch remains in the input metadata as the youngest
+compatible branch, but it is not used to choose the plotted branch when
+oldest_possible_redip_branch is available.
+
+Older links files fall back to the compatible branch list, then the range,
+then redip_branch. Colours use all focal-species branch definitions.
+
+The assigned colour is added here when writing the 7-column Circos links files
+for both the complete and branch-specific plots. The metadata-rich input links
+TSV from make_links.py does not need a colour column.
 """
 
 import argparse
@@ -30,6 +50,22 @@ from collections import defaultdict
 from pathlib import Path
 
 
+# Magma-inspired palette sampled from warm/yellow to dark purple.
+# Branches are ordered youngest -> oldest, so the AORe/oldest end is purple.
+MAGMA_PALETTE = [
+    "color=252,253,191",
+    "color=254,221,132",
+    "color=254,180,123",
+    "color=246,137,120",
+    "color=225,100,112",
+    "color=192,70,120",
+    "color=150,46,126",
+    "color=106,31,129",
+    "color=63,15,112",
+    "color=28,16,68",
+]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Prepare complete and branch-specific Circos inputs."
@@ -37,6 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--species", required=True, help="Plot label, usually species.plot_level.")
     parser.add_argument("--circos-links", required=True)
     parser.add_argument("--chr-bed", required=True)
+    parser.add_argument("--branch-definitions", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument(
         "--allow-empty",
@@ -64,6 +101,61 @@ def branch_sort_key(value: str) -> tuple[int, str]:
     except ValueError:
         return (1, value)
 
+
+def get_plot_branch(row: dict[str, str]) -> str:
+    """Return earliest/oldest compatible branch for plotting, with fallback."""
+    oldest = (row.get("oldest_possible_redip_branch") or "").strip()
+    if oldest:
+        return oldest
+    compatible = (row.get("compatible_redip_branches") or "").strip()
+    if compatible:
+        return max((x.strip() for x in compatible.split(",") if x.strip()), key=branch_sort_key)
+    branch_range = (row.get("redip_branch_range") or "").strip()
+    if branch_range:
+        return max(branch_range.split("-"), key=branch_sort_key)
+    return (row.get("redip_branch") or "").strip()
+
+
+def assign_magma_branch_colors(branch_definitions: Path) -> dict[str, str]:
+    """Use all defined branches, including branches without observed links."""
+    with branch_definitions.open(newline="") as handle:
+        branch_ids = sorted({row[0].strip() for row in csv.reader(handle, delimiter="\t")
+                             if row and row[0].strip().isdigit()}, key=branch_sort_key)
+    if not branch_ids:
+        raise ValueError("No numeric branch IDs in branch definitions")
+    # Interpolate the upstream Magma samples for more than ten branches.
+    anchors = [tuple(map(int, c.split("=")[1].split(","))) for c in MAGMA_PALETTE]
+    colors = {}
+    for i, branch in enumerate(branch_ids):
+        x = i * (len(anchors) - 1) / max(1, len(branch_ids) - 1)
+        lo = int(x)
+        hi = min(lo + 1, len(anchors) - 1)
+        rgb = [round(a + (b-a)*(x-lo)) for a,b in zip(anchors[lo], anchors[hi])]
+        colors[branch] = "color=" + ",".join(map(str, rgb))
+    return colors
+
+
+def apply_branch_colors(
+    rows: list[dict[str, str]],
+    branch_colors: dict[str, str],
+) -> list[dict[str, str]]:
+    """Return rows with the Circos color field replaced by branch palette colours."""
+    recolored: list[dict[str, str]] = []
+
+    for row_number, row in enumerate(rows, start=1):
+        branch = get_plot_branch(row)
+        if not branch:
+            raise ValueError(
+                f"Row {row_number} has no usable redip branch; cannot assign Magma colour."
+            )
+        if branch not in branch_colors:
+            raise ValueError(f"No Magma colour assigned for redip_branch '{branch}'.")
+
+        updated = row.copy()
+        updated["color"] = branch_colors[branch]
+        recolored.append(updated)
+
+    return recolored
 
 
 def chromosome_sort_key(chrom: str):
@@ -147,7 +239,7 @@ def load_links(circos_tsv: Path) -> list[dict[str, str]]:
         required = {
             "chr1", "start1", "end1",
             "chr2", "start2", "end2",
-            "color", "redip_branch",
+            "redip_branch",
         }
 
         missing = sorted(required - set(reader.fieldnames))
@@ -177,7 +269,7 @@ def filter_main_chr_rows(rows: list[dict[str, str]], valid_chr: set[str]) -> lis
 
 
 def write_links_file(rows: list[dict[str, str]], out_path: Path) -> None:
-    """Write the 7-column Circos link file consumed by circos.conf."""
+    """Write the 7-column Circos link file consumed by circos.conf, including colour."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", newline="") as out:
         writer = csv.writer(out, delimiter="\t")
@@ -312,8 +404,8 @@ def write_empty_outputs(output_dir: Path, species: str, reason: str) -> None:
         out.write(f"Reason: {reason}\n")
     with open(output_dir / "branch_summary.tsv", "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
-        writer.writerow(["branch_id", "link_rows"])
-        writer.writerow(["complete", 0])
+        writer.writerow(["plotted_branch_id", "link_rows", "color"])
+        writer.writerow(["complete", 0, ""])
     (output_dir / "NO_LINKS.txt").write_text(reason + "\n")
 
 
@@ -349,6 +441,11 @@ def main() -> None:
             return
         raise ValueError(reason)
 
+    # Assign a consistent Magma colour to each defined branch. Branch IDs are
+    # sorted youngest -> oldest, so the oldest/AORe end is dark purple.
+    branch_colors = assign_magma_branch_colors(Path(args.branch_definitions))
+    kept_rows = apply_branch_colors(kept_rows, branch_colors)
+
     # Complete plot: all links for this species/layer.
     complete_dir = output_dir / "complete"
     prepare_one_circos_dir(
@@ -358,15 +455,13 @@ def main() -> None:
         rows=kept_rows,
     )
 
-    # Branch-specific plots: one plot per redip_branch/colour.
-    # Empty branch IDs are treated as an error because those links would appear
-    # in the complete plot but silently disappear from branch-specific plots.
+    # Branch-specific plots: one plot per earliest/oldest compatible branch.
     branch_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     for row_number, row in enumerate(kept_rows, start=1):
-        branch = (row.get("redip_branch") or "").strip()
+        branch = get_plot_branch(row)
         if not branch:
             raise ValueError(
-                f"Row {row_number} in {circos_tsv} has an empty redip_branch. "
+                f"Row {row_number} in {circos_tsv} has no usable redip branch. "
                 "Cannot create branch-specific Circos plots."
             )
         branch_rows[branch].append(row)
@@ -384,22 +479,31 @@ def main() -> None:
 
     with open(output_dir / "branch_summary.tsv", "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
-        writer.writerow(["branch_id", "link_rows"])
-        writer.writerow(["complete", len(kept_rows)])
+        writer.writerow(["plotted_branch_id", "link_rows", "color"])
+        writer.writerow(["complete", len(kept_rows), "mixed"])
         for branch in sorted(branch_rows, key=branch_sort_key):
-            writer.writerow([branch, len(branch_rows[branch])])
+            writer.writerow([
+                branch,
+                len(branch_rows[branch]),
+                branch_colors[branch],
+            ])
 
     with open(output_dir / "README.txt", "w") as out:
         out.write(f"Species/plot: {species}\n")
         out.write(f"Rows retained on main chromosomes: {len(kept_rows)}\n")
         out.write("Complete plot directory: complete\n")
-        out.write("Branch-specific plot directories:\n")
+        out.write("Branch-specific plot directories (earliest/oldest compatible branch):\n")
         for branch in sorted(branch_rows, key=branch_sort_key):
             branch_label = f"branch_{safe_label(branch)}"
             out.write(
                 f"  branch_specific/{branch_label}\t"
-                f"{len(branch_rows[branch])} rows\n"
+                f"{len(branch_rows[branch])} rows\t"
+                f"{branch_colors[branch]}\n"
             )
+        out.write(
+            "Palette: Magma-style; youngest/LORe end = warm yellow-orange, "
+            "oldest/AORe end = dark purple.\n"
+        )
 
     print(f"Prepared Circos inputs for {species}")
     print(f"Output directory: {output_dir}")

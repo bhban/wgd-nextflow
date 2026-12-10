@@ -37,6 +37,30 @@ New recurrent behaviour
 
 recent_singleton_lossy rows are skipped by default because they are intended for
 quality-control/auditing, not Circos links.
+
+Missing-species-aware branch assignment
+---------------------------------------
+New classifier outputs may contain species_present: the WGD ingroup species
+represented anywhere in the full gene tree.
+
+For each rediploidisation event, a branch is considered compatible when:
+
+    branch_species intersect species_present == sharing_species
+
+This prevents missing ingroup taxa from being interpreted as evidence for a
+younger rediploidisation event. For example, with branch definitions
+1=A, 2=A,B, 3=A,B,C, 4=A,B,C,D, an event with sharing_species=A,B and
+species_present=A,B is compatible with branches 2,3,4.
+
+redip_branch is defined as the youngest compatible branch for backward
+compatibility with downstream branch-specific grouping. When metadata are
+requested, the output also reports youngest_possible_redip_branch,
+oldest_possible_redip_branch, redip_branch_range, and
+compatible_redip_branches.
+
+This script no longer assigns plotting colours. Colour assignment is handled
+downstream by prepare_circos.py so that biological branch calling and figure
+styling remain separate.
 """
 
 from __future__ import annotations
@@ -73,6 +97,21 @@ NEW_CLASSIFICATION_COLUMNS = [
     "sharing_species",
 ]
 
+CURRENT_CLASSIFICATION_COLUMNS = [
+    "tree_file",
+    "tree_index",
+    "event_level",
+    "event_type",
+    "loss_status",
+    "allowed_clade_index",
+    "num_tips_in_allowed_clade",
+    "num_target_tips_in_allowed_clade",
+    "event_index",
+    "target_tips",
+    "sharing_species",
+    "species_present",
+]
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -93,7 +132,6 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--branch-definitions", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--colors", default=None)
 
     parser.add_argument(
         "--plot-level",
@@ -317,80 +355,6 @@ def load_branch_definitions(path: str) -> Dict[str, set[str]]:
     return branch_to_species
 
 
-def load_colors(path: str | None, branch_ids: Sequence[str]) -> Dict[str, str]:
-    if path is None:
-        full_palette = [
-            "color=68,1,84",
-            "color=72,40,120",
-            "color=62,73,137",
-            "color=49,104,142",
-            "color=38,130,142",
-            "color=31,158,137",
-            "color=53,183,121",
-            "color=109,205,89",
-            "color=180,222,44",
-            "color=253,231,37",
-        ]
-
-        sorted_branch_ids = sorted(branch_ids, key=branch_sort_key)
-        n_branches = len(sorted_branch_ids)
-        n_colors = len(full_palette)
-
-        if n_branches > n_colors:
-            raise ValueError(
-                f"No --colors file was supplied, but there are {n_branches} "
-                f"branch IDs and only {n_colors} default colors."
-            )
-
-        if n_branches == 1:
-            palette_indices = [n_colors // 2]
-        else:
-            palette_indices = [
-                round(i * (n_colors - 1) / (n_branches - 1))
-                for i in range(n_branches)
-            ]
-
-        return {
-            branch_id: full_palette[idx]
-            for branch_id, idx in zip(sorted_branch_ids, palette_indices)
-        }
-
-    color_dict: Dict[str, str] = {}
-
-    with open(path, "r", newline="") as handle:
-        reader = csv.reader(handle, delimiter="\t")
-
-        for line_number, row in enumerate(reader, start=1):
-            if not row or row[0].startswith("#"):
-                continue
-            if line_number == 1 and row[0].strip().lower() in {"branch_id", "branch", "id"}:
-                continue
-
-            if len(row) < 2:
-                raise ValueError(
-                    f"Colors file '{path}' has fewer than 2 columns on line {line_number}."
-                )
-
-            branch_id = row[0].strip()
-            color = row[1].strip()
-
-            if not branch_id or not color:
-                raise ValueError(
-                    f"Colors file '{path}' has an empty field on line {line_number}."
-                )
-
-            color_dict[branch_id] = color
-
-    missing = [branch_id for branch_id in branch_ids if branch_id not in color_dict]
-    if missing:
-        raise ValueError(
-            "Colors file does not define colors for these branch IDs: "
-            f"{', '.join(sorted(missing, key=branch_sort_key))}"
-        )
-
-    return {branch_id: color_dict[branch_id] for branch_id in branch_ids}
-
-
 def add_position(
     pos_dict: Dict[str, Dict[str, str]],
     key: str,
@@ -528,16 +492,74 @@ def load_pangenes_positions(path: str) -> Dict[str, Dict[str, str]]:
     )
 
 
-def classify_species_set(species_set: set[str], branch_to_species: Dict[str, set[str]]) -> str:
-    """Assign sharing_species to the smallest matching redip branch."""
-    for branch_id in sorted(branch_to_species.keys(), key=branch_sort_key):
-        if species_set.issubset(branch_to_species[branch_id]):
-            return branch_id
+def classify_species_set(
+    sharing_species: set[str],
+    species_present: set[str],
+    branch_to_species: Dict[str, set[str]],
+) -> list[str]:
+    """
+    Return all redip branches compatible with the observed gene-tree information.
 
-    raise ValueError(
-        "Species set did not match any branch definition: "
-        f"{','.join(sorted(species_set))}"
-    )
+    A branch is compatible when the species expected on that branch, after
+    masking species absent from the gene tree, exactly equal sharing_species:
+
+        branch_species & species_present == sharing_species
+
+    Branch IDs are returned from youngest to oldest according to branch_sort_key.
+    """
+    if not sharing_species:
+        raise ValueError("sharing_species is empty.")
+
+    if not species_present:
+        raise ValueError("species_present is empty.")
+
+    if not sharing_species.issubset(species_present):
+        raise ValueError(
+            "sharing_species contains species not present in species_present: "
+            f"sharing_species={','.join(sorted(sharing_species))}; "
+            f"species_present={','.join(sorted(species_present))}"
+        )
+
+    compatible = []
+
+    for branch_id in sorted(branch_to_species.keys(), key=branch_sort_key):
+        observable_branch_species = branch_to_species[branch_id] & species_present
+
+        if observable_branch_species == sharing_species:
+            compatible.append(branch_id)
+
+    if not compatible:
+        raise ValueError(
+            "Observed species pattern did not match any branch definition after "
+            "masking absent species: "
+            f"sharing_species={','.join(sorted(sharing_species))}; "
+            f"species_present={','.join(sorted(species_present))}"
+        )
+
+    return compatible
+
+
+def summarise_compatible_branches(compatible_branches: Sequence[str]) -> tuple[str, str, str, str]:
+    """
+    Return youngest, oldest, display range, and comma-separated compatible IDs.
+
+    branch_sort_key is assumed to order branch IDs from youngest to oldest,
+    matching the existing convention in which increasing numeric branch IDs
+    move deeper toward the root.
+    """
+    if not compatible_branches:
+        raise ValueError("No compatible branches were supplied.")
+
+    sorted_branches = sorted(compatible_branches, key=branch_sort_key)
+    youngest = sorted_branches[0]
+    oldest = sorted_branches[-1]
+
+    if youngest == oldest:
+        branch_range = youngest
+    else:
+        branch_range = f"{youngest}-{oldest}"
+
+    return youngest, oldest, branch_range, ",".join(sorted_branches)
 
 
 def split_csv_field(value: str) -> list[str]:
@@ -555,6 +577,7 @@ def normalise_classification_row(row: Dict[str, str]) -> Dict[str, str]:
     out.setdefault("loss_status", "complete")
     out.setdefault("event_index", "1")
     out.setdefault("num_target_tips_in_allowed_clade", str(len(target_tips)))
+    out.setdefault("species_present", "")
 
     if not out["event_level"]:
         out["event_level"] = "standard"
@@ -580,8 +603,20 @@ def get_input_rows(classification_path: str, no_header: bool) -> list[Dict[str, 
             for line_number, row in enumerate(reader, start=1):
                 if not row:
                     continue
-                if len(row) >= len(NEW_CLASSIFICATION_COLUMNS):
-                    row_dict = dict(zip(NEW_CLASSIFICATION_COLUMNS, row[:len(NEW_CLASSIFICATION_COLUMNS)]))
+                if len(row) >= len(CURRENT_CLASSIFICATION_COLUMNS):
+                    row_dict = dict(
+                        zip(
+                            CURRENT_CLASSIFICATION_COLUMNS,
+                            row[:len(CURRENT_CLASSIFICATION_COLUMNS)],
+                        )
+                    )
+                elif len(row) >= len(NEW_CLASSIFICATION_COLUMNS):
+                    row_dict = dict(
+                        zip(
+                            NEW_CLASSIFICATION_COLUMNS,
+                            row[:len(NEW_CLASSIFICATION_COLUMNS)],
+                        )
+                    )
                 elif len(row) >= len(OLD_CLASSIFICATION_COLUMNS):
                     row_dict = dict(zip(OLD_CLASSIFICATION_COLUMNS, row[:len(OLD_CLASSIFICATION_COLUMNS)]))
                 else:
@@ -598,7 +633,9 @@ def get_input_rows(classification_path: str, no_header: bool) -> list[Dict[str, 
                 )
 
             fields = set(reader.fieldnames)
-            if set(NEW_CLASSIFICATION_COLUMNS).issubset(fields):
+            if set(CURRENT_CLASSIFICATION_COLUMNS).issubset(fields):
+                expected = CURRENT_CLASSIFICATION_COLUMNS
+            elif set(NEW_CLASSIFICATION_COLUMNS).issubset(fields):
                 expected = NEW_CLASSIFICATION_COLUMNS
             elif set(OLD_CLASSIFICATION_COLUMNS).issubset(fields):
                 expected = OLD_CLASSIFICATION_COLUMNS
@@ -631,10 +668,10 @@ def select_link_specs(
     strict: bool,
 ) -> list[tuple[Dict[str, str], Dict[str, str]]]:
     """
-    Return pairs of (endpoint_row, colour_row).
+    Return pairs of (endpoint_row, branch_row).
 
     endpoint_row supplies target_tips and genomic coordinates.
-    colour_row supplies sharing_species, redip_branch, and colour.
+    branch_row supplies sharing_species and species_present for branch assignment.
     """
     if skip_lossy_singletons:
         rows = [row for row in rows if row.get("event_type") != "recent_singleton_lossy"]
@@ -709,10 +746,9 @@ def validate_two_tip_link(row: Dict[str, str]) -> tuple[str, str, str]:
 
 def build_output_row(
     endpoint_row: Dict[str, str],
-    colour_row: Dict[str, str],
+    branch_row: Dict[str, str],
     pos_dict: Dict[str, Dict[str, str]],
     branch_to_species: Dict[str, set[str]],
-    color_dict: Dict[str, str],
     tip_separator: str,
     label_format: str,
     position_key_type: str,
@@ -727,15 +763,47 @@ def build_output_row(
     tip_species1 = parsed_tip1["species"]
     tip_species2 = parsed_tip2["species"]
 
-    colour_sharing_species_field = colour_row.get("sharing_species", "").strip()
-    colour_sharing_species = {
-        x.strip() for x in colour_sharing_species_field.split(",") if x.strip()
+    branch_sharing_species_field = branch_row.get("sharing_species", "").strip()
+    branch_sharing_species = {
+        x.strip() for x in branch_sharing_species_field.split(",") if x.strip()
     }
-    if not colour_sharing_species:
+    if not branch_sharing_species:
         raise ValueError("Colour-source sharing_species field is empty.")
 
-    redip_branch = classify_species_set(colour_sharing_species, branch_to_species)
-    color = color_dict[redip_branch]
+    species_present_field = branch_row.get("species_present", "").strip()
+
+    if species_present_field:
+        species_present = set(split_csv_field(species_present_field))
+        compatible_branches = classify_species_set(
+            sharing_species=branch_sharing_species,
+            species_present=species_present,
+            branch_to_species=branch_to_species,
+        )
+    else:
+        # Backward compatibility for classification TSVs produced before
+        # species_present was added. Preserve the previous smallest-containing-
+        # branch behaviour because the missing-species uncertainty cannot be
+        # reconstructed from those files alone.
+        compatible_branches = []
+        for branch_id in sorted(branch_to_species.keys(), key=branch_sort_key):
+            if branch_sharing_species.issubset(branch_to_species[branch_id]):
+                compatible_branches = [branch_id]
+                break
+
+        if not compatible_branches:
+            raise ValueError(
+                "Species set did not match any branch definition: "
+                f"{','.join(sorted(branch_sharing_species))}"
+            )
+
+    (
+        redip_branch,
+        oldest_possible_redip_branch,
+        redip_branch_range,
+        compatible_redip_branches,
+    ) = summarise_compatible_branches(compatible_branches)
+
+    youngest_possible_redip_branch = redip_branch
 
     key1 = extract_position_key(tip1, tip_separator, label_format, position_key_type)
     key2 = extract_position_key(tip2, tip_separator, label_format, position_key_type)
@@ -766,19 +834,22 @@ def build_output_row(
         pos_dict[key2]["chr"],
         pos_dict[key2]["start"],
         pos_dict[key2]["end"],
-        color,
     ]
 
     if include_metadata:
         output_row.extend([
             redip_branch,
+            youngest_possible_redip_branch,
+            oldest_possible_redip_branch,
+            redip_branch_range,
+            compatible_redip_branches,
             plot_level,
             endpoint_row.get("event_level", ""),
             endpoint_row.get("event_type", ""),
             endpoint_row.get("event_index", ""),
-            colour_row.get("event_level", ""),
-            colour_row.get("event_type", ""),
-            colour_row.get("loss_status", ""),
+            branch_row.get("event_level", ""),
+            branch_row.get("event_type", ""),
+            branch_row.get("loss_status", ""),
             endpoint_row.get("tree_file", ""),
             endpoint_row.get("tree_index", ""),
             endpoint_row.get("allowed_clade_index", ""),
@@ -788,7 +859,9 @@ def build_output_row(
             tip1,
             tip2,
             endpoint_row.get("sharing_species", ""),
-            colour_sharing_species_field,
+            branch_sharing_species_field,
+            endpoint_row.get("species_present", ""),
+            species_present_field,
         ])
 
     return output_row
@@ -806,17 +879,21 @@ def prepare_output_file(path: Path, on_exists: str) -> str:
 
 
 def output_header(include_metadata: bool) -> list[str]:
-    header = ["chr1", "start1", "end1", "chr2", "start2", "end2", "color"]
+    header = ["chr1", "start1", "end1", "chr2", "start2", "end2"]
     if include_metadata:
         header.extend([
             "redip_branch",
+            "youngest_possible_redip_branch",
+            "oldest_possible_redip_branch",
+            "redip_branch_range",
+            "compatible_redip_branches",
             "plot_level",
             "link_source_event_level",
             "link_source_event_type",
             "link_source_event_index",
-            "colour_source_event_level",
-            "colour_source_event_type",
-            "colour_source_loss_status",
+            "branch_source_event_level",
+            "branch_source_event_type",
+            "branch_source_loss_status",
             "tree_file",
             "tree_index",
             "allowed_clade_index",
@@ -826,7 +903,9 @@ def output_header(include_metadata: bool) -> list[str]:
             "link_tip1",
             "link_tip2",
             "sharing_species",
-            "colour_sharing_species",
+            "branch_sharing_species",
+            "species_present",
+            "branch_species_present",
         ])
     return header
 
@@ -864,7 +943,6 @@ def main() -> None:
     setup_logging(args.log_level)
 
     branch_to_species = load_branch_definitions(args.branch_definitions)
-    color_dict = load_colors(args.colors, list(branch_to_species.keys()))
 
     positions_path, source_type = resolve_positions_source(args)
     logging.info("Using positions file: %s", positions_path)
@@ -898,15 +976,14 @@ def main() -> None:
     )
 
     output_rows: list[list[str]] = []
-    for endpoint_row, colour_row in link_specs:
+    for endpoint_row, branch_row in link_specs:
         try:
             output_rows.append(
                 build_output_row(
                     endpoint_row=endpoint_row,
-                    colour_row=colour_row,
+                    branch_row=branch_row,
                     pos_dict=pos_dict,
                     branch_to_species=branch_to_species,
-                    color_dict=color_dict,
                     tip_separator=args.tip_separator,
                     label_format=args.label_format,
                     position_key_type=args.position_key_type,
@@ -941,4 +1018,3 @@ if __name__ == "__main__":
     except Exception as exc:
         logging.error(str(exc))
         sys.exit(1)
-

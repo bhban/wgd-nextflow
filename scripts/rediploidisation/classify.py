@@ -34,6 +34,15 @@ For focal B and --required-copies 2, this can produce:
     ancestral  ancestral_lossy          B1,B2,B3
 
 The ancestral row is classified using MRCA(B1,B2,B3).
+
+Species-presence metadata
+-------------------------
+Each output row also records species_present: the set of WGD ingroup species
+(--allowed-species / redip species from --genomes-tsv) that are represented
+anywhere in the full gene tree. This allows downstream branch assignment to
+distinguish an exact branch call from a range of branches that are
+observationally indistinguishable because intermediate/deeper ingroup species
+are absent from that gene tree.
 """
 
 from __future__ import annotations
@@ -248,6 +257,18 @@ def handle_error(message: str, strict: bool) -> None:
         raise ValueError(message)
 
     logging.warning(message)
+
+
+def find_species_present(
+    tree: ete3.Tree,
+    allowed_species: Set[str],
+    tip_separator: str,
+    label_format: str,
+) -> List[str]:
+    """Return WGD ingroup species represented anywhere in the full gene tree."""
+    labels = pull_tip_labels_from_ete3obj(tree)
+    tree_species = set(get_species_from_labels(labels, tip_separator, label_format))
+    return sorted(tree_species & allowed_species)
 
 
 def is_allowed_clade(
@@ -557,6 +578,7 @@ def append_event_row(
     event_index: int,
     target_tips: Sequence[str],
     sharing_species: Sequence[str],
+    species_present: Sequence[str],
 ) -> None:
     rows.append([
         tree_name,
@@ -570,6 +592,7 @@ def append_event_row(
         str(event_index),
         ",".join(sorted(target_tips)),
         ",".join(sorted(sharing_species)),
+        ",".join(sorted(species_present)),
     ])
 
 
@@ -579,6 +602,7 @@ def classify_tree_standard(
     tree_index: int,
     target_species: str,
     qualifying_clades: Sequence[ete3.TreeNode],
+    species_present: Sequence[str],
     tip_separator: str,
     label_format: str,
     copy_mode: str,
@@ -632,6 +656,7 @@ def classify_tree_standard(
             event_index=1,
             target_tips=target_tips,
             sharing_species=sharing_species,
+            species_present=species_present,
         )
 
     return rows
@@ -643,6 +668,7 @@ def classify_tree_recurrent(
     tree_index: int,
     target_species: str,
     qualifying_clades: Sequence[ete3.TreeNode],
+    species_present: Sequence[str],
     tip_separator: str,
     label_format: str,
     required_copies: int,
@@ -693,6 +719,7 @@ def classify_tree_recurrent(
                 event_index=1,
                 target_tips=all_target_tips,
                 sharing_species=sharing_species,
+                species_present=species_present,
             )
 
             continue
@@ -732,6 +759,7 @@ def classify_tree_recurrent(
                 event_index=event_index,
                 target_tips=group_target_tips,
                 sharing_species=sharing_species,
+                species_present=species_present,
             )
 
         unused_target_tips = sorted(set(all_target_tips) - used_recent_tips)
@@ -779,6 +807,7 @@ def classify_tree_recurrent(
                     event_index=singleton_start_index + offset,
                     target_tips=[singleton_tip],
                     sharing_species=[target_species],
+                    species_present=species_present,
                 )
 
         if should_write_ancestral:
@@ -812,6 +841,7 @@ def classify_tree_recurrent(
                 event_index=1,
                 target_tips=all_target_tips,
                 sharing_species=sharing_species,
+                species_present=species_present,
             )
 
     return rows
@@ -845,6 +875,13 @@ def classify_tree(
         max_tips=max_tips,
     )
 
+    species_present = find_species_present(
+        tree=tree,
+        allowed_species=allowed_species,
+        tip_separator=tip_separator,
+        label_format=label_format,
+    )
+
     if recurrent_wgd:
         return classify_tree_recurrent(
             tree=tree,
@@ -852,6 +889,7 @@ def classify_tree(
             tree_index=tree_index,
             target_species=target_species,
             qualifying_clades=qualifying_clades,
+            species_present=species_present,
             tip_separator=tip_separator,
             label_format=label_format,
             required_copies=required_copies,
@@ -868,6 +906,7 @@ def classify_tree(
         tree_index=tree_index,
         target_species=target_species,
         qualifying_clades=qualifying_clades,
+        species_present=species_present,
         tip_separator=tip_separator,
         label_format=label_format,
         copy_mode=copy_mode,
@@ -902,6 +941,7 @@ def output_header() -> List[str]:
         "event_index",
         "target_tips",
         "sharing_species",
+        "species_present",
     ]
 
 
@@ -1062,4 +1102,3 @@ if __name__ == "__main__":
     except Exception as exc:
         logging.error(str(exc))
         sys.exit(1)
-

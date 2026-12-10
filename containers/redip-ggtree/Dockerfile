@@ -32,7 +32,8 @@ RUN Rscript -e "install.packages(c( \
     'readr', \
     'dplyr', \
     'stringr', \
-    'tidyr' \
+    'tidyr', \
+    'purrr' \
 ), repos = 'https://cloud.r-project.org')"
 
 RUN Rscript -e "BiocManager::install('ggtree', ask = FALSE, update = FALSE); \
@@ -46,7 +47,8 @@ RUN Rscript -e "suppressPackageStartupMessages({ \
     library(readr); \
     library(dplyr); \
     library(stringr); \
-    library(tidyr) \
+    library(tidyr); \
+    library(purrr) \
 }); \
 cat('ggplot2=', as.character(packageVersion('ggplot2')), '\n'); \
 cat('ggtree=', as.character(packageVersion('ggtree')), '\n'); \

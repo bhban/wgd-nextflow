@@ -984,14 +984,14 @@ Tree filenames must end in `.rooted.treefile`.
 
 ### Rediploidisation species-tree plots
 
-The rediploidisation workflow can generate species-tree plots using branch definitions and optional annotation/colour files.
+The rediploidisation workflow generates species-tree plots using branch definitions and optional tip annotations. Circos links are assigned to the oldest compatible branch, while species-tree counts are distributed equally among compatible branches. Both plots use a shared Magma-style palette based on all defined branches for the focal species (branch 1 yellow, oldest branch dark purple). The legacy `branch_colors` parameter must remain empty. The metadata-rich links TSV retains the full compatible branch range; colours are assigned during Circos preparation.
 
 Relevant plot parameters include:
 
 ```yaml
 rediploidisation:
   species_tree_annotation: "path/to/annotation.tsv"
-  branch_colors: "path/to/branch_colors.tsv"
+  branch_colors: ""
   species_tree_plot_width: 8
   species_tree_plot_height: 6
   species_tree_plot_dpi: 300
