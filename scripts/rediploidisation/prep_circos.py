@@ -45,6 +45,10 @@ TSV from make_links.py does not need a colour column.
 
 import argparse
 import csv
+import gzip
+import json
+import shutil
+from fractions import Fraction
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -75,6 +79,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chr-bed", required=True)
     parser.add_argument("--branch-definitions", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--self-synteny", type=Path, help="GENESPACE self synHits TSV (gzip supported)")
+    parser.add_argument("--focal-species", help="Genome ID for validating self-synteny rows")
+    parser.add_argument("--min-classified-pairs", type=int, default=3)
+    parser.add_argument("--chr-label-size", type=int, default=80)
+    parser.add_argument("--tick-label-size", type=int, default=34)
     parser.add_argument(
         "--allow-empty",
         action=argparse.BooleanOptionalAction,
@@ -285,13 +294,152 @@ def write_links_file(rows: list[dict[str, str]], out_path: Path) -> None:
             ])
 
 
+def compatible_branches(row, valid_branches):
+    """Explicit sets take precedence; legacy ranges are inclusive."""
+    explicit = (row.get("compatible_redip_branches") or "").strip()
+    if explicit:
+        branches = set(x.strip() for x in explicit.split(",") if x.strip())
+    else:
+        branch_range = (row.get("redip_branch_range") or "").strip()
+        youngest = (row.get("youngest_possible_redip_branch") or row.get("redip_branch") or "").strip()
+        oldest = (row.get("oldest_possible_redip_branch") or youngest).strip()
+        if branch_range:
+            bounds = branch_range.split("-")
+            youngest, oldest = bounds[0], bounds[-1]
+        if not youngest:
+            return frozenset()
+        if youngest not in valid_branches or oldest not in valid_branches or int(youngest) > int(oldest):
+            raise ValueError(f"Invalid branch range: {youngest}-{oldest}")
+        branches = {b for b in valid_branches if int(youngest) <= int(b) <= int(oldest)}
+    if not branches or not branches <= set(valid_branches):
+        raise ValueError(f"Invalid compatible branches: {branches}")
+    return frozenset(branches)
+
+
+def pair_key(a, b):
+    return tuple(sorted((a, b)))
+
+
+def index_pair_calls(rows, valid_branches):
+    """Deduplicate unordered gene pairs; conflicting calls are excluded, not guessed."""
+    calls = defaultdict(set)
+    for row in rows:
+        a, b = row.get("link_gene1"), row.get("link_gene2")
+        if not a or not b:
+            raise ValueError("Synteny track requires link_gene1/link_gene2; regenerate links with updated make_links.py")
+        if a == b:
+            continue
+        branches = compatible_branches(row, valid_branches)
+        if branches:
+            calls[pair_key(a, b)].add(branches)
+    return calls
+
+
+def summarize_block(pairs, calls, min_pairs=3):
+    weights = defaultdict(Fraction)
+    n = conflicts = 0
+    for pair in set(pairs):
+        sets = calls.get(pair, set())
+        if len(sets) > 1:
+            conflicts += 1
+        elif len(sets) == 1:
+            branches = next(iter(sets))
+            n += 1
+            for branch in branches:
+                weights[branch] += Fraction(1, len(branches))
+    dominant = max(weights, key=lambda b: (weights[b], branch_sort_key(b))) if weights else ""
+    fraction = weights[dominant] / n if n else Fraction(0)
+    status = ("no_data" if not n else "insufficient_pairs" if n < min_pairs else
+              "majority" if fraction > Fraction(1, 2) else "no_majority")
+    return weights, n, conflicts, dominant, fraction, status
+
+
+def read_self_blocks(path, species, chromosome_bounds):
+    """Use only non-identical, explicit GENESPACE anchor pairs with block IDs."""
+    blocks = {}
+    opener = gzip.open if path.suffix == ".gz" else open
+    lookup = {c.lower(): c for c in chromosome_bounds}
+    with opener(path, "rt", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        required = {"blkID", "isAnchor", "genome1", "genome2", "id1", "id2",
+                    "chr1", "chr2", "start1", "end1", "start2", "end2"}
+        if not required <= set(reader.fieldnames or []):
+            raise ValueError(f"Missing GENESPACE columns: {required - set(reader.fieldnames or [])}")
+        for row in reader:
+            if row["genome1"] != species or row["genome2"] != species:
+                raise ValueError(f"Non-focal self-synteny row in {path}")
+            if row["isAnchor"].lower() not in {"true", "t", "1"} or row["blkID"] in {"", "NA"}:
+                continue
+            if not row["id1"] or not row["id2"] or row["id1"] == row["id2"]:
+                continue
+            if any(row[f"chr{i}"].lower() not in lookup for i in (1, 2)):
+                continue
+            ends = []
+            for i in (1, 2):
+                chrom = lookup[row[f"chr{i}"].lower()]
+                start, end = int(row[f"start{i}"]), int(row[f"end{i}"])
+                lo, hi = chromosome_bounds[chrom]
+                if not lo <= start < end <= hi:
+                    raise ValueError(f"Anchor outside chromosome bounds: {chrom}:{start}-{end}")
+                ends.append((chrom, start, end, row[f"id{i}"]))
+            ends.sort(key=lambda e: (chromosome_sort_key(e[0]), e[1], e[2], e[3]))
+            key = (row["blkID"], ends[0][0], ends[1][0])
+            block = blocks.setdefault(key, {"pairs": set(), "intervals": [[e[0], e[1], e[2]] for e in ends]})
+            block["pairs"].add(pair_key(ends[0][3], ends[1][3]))
+            for interval, e in zip(block["intervals"], ends):
+                interval[1] = min(interval[1], e[1])
+                interval[2] = max(interval[2], e[2])
+    return blocks
+
+
+def write_block_track(blocks, calls, output_dir, min_pairs):
+    track = output_dir / "syntenic_blocks.track.txt"
+    summary = output_dir / "syntenic_block_redip_summary.tsv"
+    with track.open("w") as t, summary.open("w", newline="") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow(["block_id", "chr1", "start1", "end1", "chr2", "start2", "end2",
+                         "n_anchor_pairs", "n_classified_pairs", "n_conflicting_pairs", "dominant_branch",
+                         "dominant_branch_fraction", "block_colour_branch", "block_colour_status", "branch_weights"])
+        for key, block in sorted(blocks.items()):
+            weights, n, conflicts, dominant, fraction, status = summarize_block(block["pairs"], calls, min_pairs)
+            branch = dominant if status == "majority" else ""
+            name = f"redip_block_{branch}" if branch else "redip_block_grey"
+            for chrom, start, end in block["intervals"]:
+                t.write(f"{chrom}\t{start}\t{end}\tfill_color={name}\n")
+            writer.writerow([key[0], *block["intervals"][0], *block["intervals"][1], len(block["pairs"]), n,
+                             conflicts, dominant, float(fraction) if n else "", branch, status,
+                             json.dumps({b: str(weights[b]) for b in sorted(weights, key=branch_sort_key)})])
+    return track
+
+
 def write_circos_conf(
     plot_name: str,
     out_conf: Path,
     karyotype_path: Path,
     links_path: Path,
+    track_path: Path | None = None,
+    branch_colors: dict | None = None,
+    chr_label_size: int = 80,
+    tick_label_size: int = 34,
 ) -> None:
     """Write a self-contained Circos configuration for one links file."""
+    track_conf = ""
+    if track_path is not None and track_path.stat().st_size:
+        colors = "\n".join(f"redip_block_{b} = {c.split('=', 1)[1]}" for b, c in branch_colors.items())
+        track_conf = f"""<colors>
+redip_block_grey = 180,180,180
+{colors}
+</colors>
+<plots>
+<plot>
+type = highlight
+file = {track_path.name}
+r0 = 0.80r
+r1 = 0.82r
+stroke_thickness = 0
+</plot>
+</plots>
+"""
     conf = f"""karyotype = {karyotype_path.name}
 
 chromosomes_units = 1000000
@@ -310,34 +458,36 @@ stroke_thickness = 2p
 show_label       = yes
 label_font       = default
 label_radius     = dims(ideogram,radius_outer) + 0.08r
-label_size       = 64p
+label_size       = {chr_label_size}p
 label_parallel   = yes
 </ideogram>
 
 <ticks>
 show_ticks       = yes
 show_tick_labels = yes
+multiplier = 1e-6
 
 <tick>
 spacing        = 10u
-size           = 8p
+size           = 10p
 thickness      = 2p
 color          = black
 show_label     = no
 </tick>
 
 <tick>
-spacing        = 50u
-size           = 12p
+spacing        = 20u
+size           = 16p
 thickness      = 2p
 color          = black
 show_label     = yes
-label_size     = 20p
+label_size     = {tick_label_size}p
 label_offset   = 10p
 format         = %d
 </tick>
 </ticks>
 
+{track_conf}
 <links>
 <link>
 file          = {links_path.name}
@@ -373,6 +523,10 @@ def prepare_one_circos_dir(
     out_dir: Path,
     chr_bed: Path,
     rows: list[dict[str, str]],
+    track: Path | None = None,
+    branch_colors: dict | None = None,
+    chr_label_size: int = 80,
+    tick_label_size: int = 34,
 ) -> None:
     """Write one runnable Circos directory."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -382,11 +536,17 @@ def prepare_one_circos_dir(
 
     make_karyotype(chr_bed, karyotype_path)
     write_links_file(rows, links_path)
+    local_track = None
+    if track is not None:
+        local_track = out_dir / track.name
+        shutil.copyfile(track, local_track)
     write_circos_conf(
         plot_name=plot_name,
         out_conf=conf_path,
         karyotype_path=karyotype_path,
         links_path=links_path,
+        track_path=local_track, branch_colors=branch_colors,
+        chr_label_size=chr_label_size, tick_label_size=tick_label_size,
     )
 
     with open(out_dir / "README.txt", "w") as out:
@@ -411,6 +571,8 @@ def write_empty_outputs(output_dir: Path, species: str, reason: str) -> None:
 
 def main() -> None:
     args = parse_args()
+    if min(args.min_classified_pairs, args.chr_label_size, args.tick_label_size) < 1:
+        raise ValueError("Minimum pairs and label sizes must be positive")
 
     species = args.species
     circos_tsv = Path(args.circos_links)
@@ -427,12 +589,22 @@ def main() -> None:
     # Build a temporary karyotype once to identify valid main chromosomes.
     tmp_karyotype = output_dir / "_tmp_karyotype_check.txt"
     chr_names = make_karyotype(chr_bed, tmp_karyotype)
+    chromosome_bounds = {r[2]: (int(r[4]), int(r[5])) for r in (line.split() for line in tmp_karyotype.read_text().splitlines())}
     tmp_karyotype.unlink(missing_ok=True)
     valid_chr = set(chr_names)
 
     all_rows = load_links(circos_tsv)
     kept_rows = filter_main_chr_rows(all_rows, valid_chr)
 
+    branch_colors = (assign_magma_branch_colors(Path(args.branch_definitions))
+                     if kept_rows or args.self_synteny is not None else {})
+    track = None
+    if args.self_synteny is not None:
+        if not args.focal_species:
+            raise ValueError("--focal-species is required with --self-synteny")
+        blocks = read_self_blocks(args.self_synteny, args.focal_species, chromosome_bounds)
+        calls = index_pair_calls(kept_rows, branch_colors)
+        track = write_block_track(blocks, calls, output_dir, args.min_classified_pairs)
     if not kept_rows:
         reason = f"No links remained after filtering to main chromosomes for {species}."
         if args.allow_empty:
@@ -443,7 +615,6 @@ def main() -> None:
 
     # Assign a consistent Magma colour to each defined branch. Branch IDs are
     # sorted youngest -> oldest, so the oldest/AORe end is dark purple.
-    branch_colors = assign_magma_branch_colors(Path(args.branch_definitions))
     kept_rows = apply_branch_colors(kept_rows, branch_colors)
 
     # Complete plot: all links for this species/layer.
@@ -453,6 +624,8 @@ def main() -> None:
         out_dir=complete_dir,
         chr_bed=chr_bed,
         rows=kept_rows,
+        track=track, branch_colors=branch_colors,
+        chr_label_size=args.chr_label_size, tick_label_size=args.tick_label_size,
     )
 
     # Branch-specific plots: one plot per earliest/oldest compatible branch.
@@ -475,6 +648,8 @@ def main() -> None:
             out_dir=branch_specific_root / branch_label,
             chr_bed=chr_bed,
             rows=branch_rows[branch],
+            track=track, branch_colors=branch_colors,
+            chr_label_size=args.chr_label_size, tick_label_size=args.tick_label_size,
         )
 
     with open(output_dir / "branch_summary.tsv", "w", newline="") as handle:

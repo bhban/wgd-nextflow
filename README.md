@@ -1579,3 +1579,60 @@ Please cite the tools used in your analysis, including:
 - ANNEVO, if annotation was run
 - Circos, if rediploidisation plots were generated
 
+
+### Rediploidisation Circos self-syntenic block track
+
+The Circos preparation step uses GENESPACE's focal-genome self comparison at
+`workingDir/syntenicHits/<species>_vs_<species>.synHits.txt.gz` (or `.txt`).
+It uses `isAnchor` hits with a nonmissing `blkID` and distinct `id1`/`id2`,
+retaining blocks on chromosomes present in the chromosome-length BED.
+The block intervals span the minimum and maximum anchor coordinates on each
+side. Gene IDs from `make_links.py` are matched to the unordered anchor gene
+pairs, not to interval overlap. The link and anchor gene IDs must be from the
+same annotation; no fuzzy ID matching is performed. If the self-comparison
+file is absent, the existing link-only plot is generated with a warning and a
+`NO_SYNTENY_TRACK.txt` marker. A malformed file fails rather than silently
+producing a misleading track.
+
+Each distinct classified anchor pair contributes one unit of weight, split
+exactly equally over its explicitly compatible branches. Non-contiguous
+compatible sets are preserved. Duplicate identical calls count once;
+conflicting calls for the same gene pair are excluded and counted separately.
+The branch with strictly more than half of the classified weight colours both
+block intervals using the same Magma palette as the links. Otherwise the block
+is grey, as are blocks with no classified pairs or fewer than the configured
+minimum. This is a descriptive majority, not a statistical confidence test.
+The denominator is the classified non-conflicting anchor pairs, not all anchors.
+Recent and ancestral plot layers are calculated separately. Within a layer,
+the complete and branch-specific plots share the same full-layer block track.
+Individual links retain the oldest-compatible-branch colouring rule.
+
+```yaml
+rediploidisation:
+  circos_synteny_track: true
+  circos_synteny_min_classified_pairs: 3
+  circos_label_size: 80
+  circos_tick_label_size: 34
+```
+
+Set the minimum to 1 to allow a majority based on any positive number of
+classified pairs. The majority threshold is strictly 50% and is not configurable.
+The tick marks use 10 Mb minor and 20 Mb major spacing, with lengths 10p and
+16p, respectively. The track is placed inside the chromosome ideograms.
+
+The `circos_inputs/<layer>/<species>/syntenic_block_redip_summary.tsv` records
+block coordinates, anchor and classified counts, conflicting pair counts,
+dominant branch and fraction, plotted branch, colour status, and exact
+fractional branch weights as JSON strings (e.g. `"8/3"`). The corresponding
+`syntenic_blocks.track.txt` is copied into each runnable Circos directory.
+These files are also copied into the published Circos plots directory. Where
+blocks overlap on one chromosome, the single track can visually obscure some
+intervals; consult the TSV for the complete block list. Empty link layers still
+produce the existing no-links marker rather than a rendered figure, but the
+block summary is written when a self-synteny file is available.
+
+Run the synthetic regression tests (no Nextflow or Circos required):
+
+```bash
+python -B -m unittest discover -s tests -p 'test_redip*.py' -v
+```

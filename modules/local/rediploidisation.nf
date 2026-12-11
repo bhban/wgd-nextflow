@@ -313,6 +313,8 @@ process PREP_REDIP_CIRCOS {
     path branch_definitions
     path prep_script
     path redip_utils
+    path genespace_wd
+    val redip_params
 
     output:
     tuple val(species),
@@ -326,7 +328,21 @@ process PREP_REDIP_CIRCOS {
           emit: summaries
 
     script:
+    def track_enabled = redip_params.circos_synteny_track != false
+    def track_setup = track_enabled ? """
+    synhits="${genespace_wd}/syntenicHits/${species}_vs_${species}.synHits.txt.gz"
+    if [[ ! -f "\$synhits" ]]; then
+        synhits="${genespace_wd}/syntenicHits/${species}_vs_${species}.synHits.txt"
+    fi
+    if [[ -f "\$synhits" ]]; then
+        track_args=(--self-synteny "\$synhits" --focal-species '${species}')
+    else
+        echo 'WARNING: self-synteny synHits file missing for ${species}; omitting block track' >&2
+    fi
+    """ : ''
     """
+    track_args=()
+    ${track_setup}
     mkdir -p rediploidisation/circos_inputs/${plot_level}
     mkdir -p rediploidisation/circos_input_summaries
 
@@ -338,7 +354,15 @@ process PREP_REDIP_CIRCOS {
         --circos-links ${circos_links} \
         --branch-definitions ${branch_definitions}/${species}.branch_definitions.tsv \
         --chr-bed ${chr_bed} \
+        "\${track_args[@]}" \
+        --min-classified-pairs ${redip_params.circos_synteny_min_classified_pairs} \
+        --chr-label-size ${redip_params.circos_label_size} \
+        --tick-label-size ${redip_params.circos_tick_label_size} \
         --output-dir rediploidisation/circos_inputs/${plot_level}/${species}
+
+    if [[ ${track_enabled} == true && "\${#track_args[@]}" -eq 0 ]]; then
+        echo "GENESPACE self-synteny synHits file unavailable for ${species}" > rediploidisation/circos_inputs/${plot_level}/${species}/NO_SYNTENY_TRACK.txt
+    fi
 
     summary="rediploidisation/circos_inputs/${plot_level}/${species}/branch_summary.tsv"
 
@@ -819,7 +843,9 @@ workflow REDIPLOIDISATION {
         circos_links_with_chr_beds_ch,
         WRITE_BRANCH_DEFS.out,
         prep_script_ch,
-        redip_utils_ch
+        redip_utils_ch,
+        genespace_wd,
+        redip_params
     )
 
     PLOT_REDIP_CIRCOS(PREP_REDIP_CIRCOS.out.inputs)

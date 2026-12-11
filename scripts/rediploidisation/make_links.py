@@ -862,6 +862,8 @@ def build_output_row(
             branch_sharing_species_field,
             endpoint_row.get("species_present", ""),
             species_present_field,
+            parsed_tip1["gene"],
+            parsed_tip2["gene"],
         ])
 
     return output_row
@@ -906,6 +908,8 @@ def output_header(include_metadata: bool) -> list[str]:
             "branch_sharing_species",
             "species_present",
             "branch_species_present",
+            "link_gene1",
+            "link_gene2",
         ])
     return header
 
